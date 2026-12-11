@@ -551,6 +551,10 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                             seen_ids.add(mid)
                             target_ids.append(mid)
 
+                    previous_models: dict[str, dict[str, Any]] = (self.data or {}).get(
+                        "models", {}
+                    )
+
                     fetched = await asyncio.gather(
                         *(self._async_fetch_design(session, mid, headers) for mid in target_ids),
                         return_exceptions=True,
@@ -573,14 +577,13 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                         if not boost_val and mid in fallback_by_id:
                             boost_val = _to_int(fallback_by_id[mid].get("boost", 0))
                         item["boost"] = boost_val
-        except UpdateFailed:
+        except (UpdateFailed, ConfigEntryAuthFailed):
             raise
         except Exception as err:
             raise UpdateFailed(f"Error communicating with MakerWorld API: {err}") from err
 
         models_list.sort(key=lambda m: m["download"], reverse=True)
         models: dict[str, dict[str, Any]] = {}
-        previous_models: dict[str, dict[str, Any]] = (self.data or {}).get("models", {})
         for rank, item in enumerate(models_list, start=1):
             item["rank"] = rank
             design_id = item["designId"]
