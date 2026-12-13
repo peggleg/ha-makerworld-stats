@@ -6,11 +6,11 @@ import json
 import logging
 import re
 import time
-from datetime import timedelta
+from datetime import timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import aiohttp
-import async_timeout
 
 from custom_components.makerworld.const import MAX_CONCURRENT_MODEL_FETCHES
 from homeassistant.core import HomeAssistant
@@ -39,6 +39,8 @@ from .const import (
     DEFAULT_GIFT_CARD_VALUE,
     DEFAULT_CURRENCY,
     DEFAULT_SCAN_INTERVAL,
+    RETRY_AFTER_DEFAULT_SECONDS,
+    RETRY_AFTER_MAX_SECONDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -139,7 +141,7 @@ async def async_fetch_uploaded_models(
     merged_by_id: dict[str, dict[str, Any]] = {}
     clean_handle = handle.strip().lstrip("@")
 
-    async with async_timeout.timeout(25):
+    async with asyncio.timeout(25):
         async with aiohttp.ClientSession() as session:
             # 1. Authenticated creator data-overview (returns full historical statisticalList)
             if token:
@@ -371,20 +373,64 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                 merged.append(mid_str)
         return merged
 
-    async def _async_fetch_design(self, session, design_id, headers):
-        url = DESIGN_API_URL.format(design_id=design_id)
-        try:
-            async with self._fetch_semaphore:
-                async with async_timeout.timeout(15):
+    @staticmethod
+    def _retry_after_seconds(value: str | None) -> float:
+        """Parse Retry-After as delay-seconds or an HTTP-date; default 2s."""
+        if value is not None:
+            try:
+                return float(max(0, int(value)))
+            except (ValueError, OverflowError):
+                try:
+                    retry_at = parsedate_to_datetime(value)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    return max(0.0, retry_at.timestamp() - time.time())
+                except (TypeError, ValueError, OverflowError, OSError):
+                    pass
+        return RETRY_AFTER_DEFAULT_SECONDS
+
+    async def _async_fetch_design_json(self, session, url, headers, design_id):
+        """Fetch design JSON, retrying once on HTTP 429."""
+        async with self._fetch_semaphore:
+            for attempt in range(2):
+                async with asyncio.timeout(15):
                     async with session.get(url, headers=headers) as resp:
-                        if resp.status != 200:
+                        if resp.status == 200:
+                            return await resp.json(content_type=None)
+                        if resp.status != 429:
                             _LOGGER.warning(
                                 "Failed to fetch model %s (HTTP %s)", design_id, resp.status
                             )
                             return None
-                        raw = await resp.json(content_type=None)
+                        if attempt == 1:
+                            _LOGGER.warning(
+                                "Rate limited fetching model %s after retry", design_id
+                            )
+                            return None
+                        delay = self._retry_after_seconds(resp.headers.get("Retry-After"))
+                if delay > RETRY_AFTER_MAX_SECONDS:
+                    _LOGGER.warning(
+                        "Rate limited fetching model %s; Retry-After exceeds %.0fs",
+                        design_id,
+                        RETRY_AFTER_MAX_SECONDS,
+                    )
+                    return None
+                _LOGGER.debug(
+                    "Rate limited fetching model %s; retrying in %.0fs",
+                    design_id,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+        return None
+
+    async def _async_fetch_design(self, session, design_id, headers):
+        url = DESIGN_API_URL.format(design_id=design_id)
+        try:
+            raw = await self._async_fetch_design_json(session, url, headers, design_id)
         except Exception as err:
             _LOGGER.warning("Error fetching model %s: %s", design_id, err)
+            return None
+        if raw is None:
             return None
 
         d = raw.get("data", raw) if isinstance(raw, dict) else {}
@@ -495,7 +541,7 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
         watched_ids = self._get_watched_ids()
 
         try:
-            async with async_timeout.timeout(60 + 15 * ((len(watched_ids) + MAX_CONCURRENT_MODEL_FETCHES - 1) // MAX_CONCURRENT_MODEL_FETCHES)):
+            async with asyncio.timeout(60) as update_timeout:
                 async with aiohttp.ClientSession() as session:
                     async with session.get(API_BASE_URL, headers=headers) as response:
                         if response.status in (401, 403):
@@ -551,6 +597,18 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                             seen_ids.add(mid)
                             target_ids.append(mid)
 
+                    previous_models: dict[str, dict[str, Any]] = (self.data or {}).get(
+                        "models", {}
+                    )
+
+                    # Each batch allows two 15s attempts plus a 30s rate-limit wait.
+                    batches = (
+                        len(target_ids) + MAX_CONCURRENT_MODEL_FETCHES - 1
+                    ) // MAX_CONCURRENT_MODEL_FETCHES
+                    update_timeout.reschedule(
+                        asyncio.get_running_loop().time() + 60 * batches + 5
+                    )
+
                     fetched = await asyncio.gather(
                         *(self._async_fetch_design(session, mid, headers) for mid in target_ids),
                         return_exceptions=True,
@@ -573,14 +631,13 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                         if not boost_val and mid in fallback_by_id:
                             boost_val = _to_int(fallback_by_id[mid].get("boost", 0))
                         item["boost"] = boost_val
-        except UpdateFailed:
+        except (UpdateFailed, ConfigEntryAuthFailed):
             raise
         except Exception as err:
             raise UpdateFailed(f"Error communicating with MakerWorld API: {err}") from err
 
         models_list.sort(key=lambda m: m["download"], reverse=True)
         models: dict[str, dict[str, Any]] = {}
-        previous_models: dict[str, dict[str, Any]] = (self.data or {}).get("models", {})
         for rank, item in enumerate(models_list, start=1):
             item["rank"] = rank
             design_id = item["designId"]

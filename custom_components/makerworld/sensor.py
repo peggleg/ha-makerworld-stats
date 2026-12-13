@@ -99,12 +99,15 @@ async def async_setup_entry(
         known_model_ids.add(design_id)
         entities.append(MakerWorldModelSensor(coordinator, design_id, entry))
 
-    # Remove stale profile sensors or unselected model sensors from registry
-    valid_unique_ids = {e.unique_id for e in entities}
-    ent_reg = er.async_get(hass)
-    for reg_entry in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
-        if reg_entry.domain == "sensor" and reg_entry.unique_id not in valid_unique_ids:
-            ent_reg.async_remove(reg_entry.entity_id)
+    # Remove stale profile sensors or unselected model sensors from registry.
+    # Skip when discovery returned no models: an empty list also happens on a
+    # network/parse failure, and pruning then would delete valid entities.
+    if models:
+        valid_unique_ids = {e.unique_id for e in entities}
+        ent_reg = er.async_get(hass)
+        for reg_entry in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+            if reg_entry.domain == "sensor" and reg_entry.unique_id not in valid_unique_ids:
+                ent_reg.async_remove(reg_entry.entity_id)
 
     async_add_entities(entities)
 
