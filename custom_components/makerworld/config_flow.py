@@ -1,11 +1,11 @@
 """Config flow for MakerWorld Stats integration."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 import logging
 from typing import Any
 import aiohttp
-import async_timeout
 import voluptuous as vol
 
 from homeassistant import config_entries
@@ -38,7 +38,7 @@ async def validate_token(token: str) -> tuple[bool, dict[str, Any] | str]:
         "Accept": "application/json",
     }
     try:
-        async with async_timeout.timeout(10):
+        async with asyncio.timeout(10):
             async with aiohttp.ClientSession() as session:
                 async with session.get(API_BASE_URL, headers=headers) as response:
                     if response.status in (401, 403):

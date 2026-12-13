@@ -10,7 +10,6 @@ from datetime import timedelta
 from typing import Any
 
 import aiohttp
-import async_timeout
 
 from custom_components.makerworld.const import MAX_CONCURRENT_MODEL_FETCHES
 from homeassistant.core import HomeAssistant
@@ -141,7 +140,7 @@ async def async_fetch_uploaded_models(
     merged_by_id: dict[str, dict[str, Any]] = {}
     clean_handle = handle.strip().lstrip("@")
 
-    async with async_timeout.timeout(25):
+    async with asyncio.timeout(25):
         async with aiohttp.ClientSession() as session:
             # 1. Authenticated creator data-overview (returns full historical statisticalList)
             if token:
@@ -377,7 +376,7 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
         """Fetch design JSON, retrying once on HTTP 429."""
         for attempt in range(2):
             async with self._fetch_semaphore:
-                async with async_timeout.timeout(15):
+                async with asyncio.timeout(15):
                     async with session.get(url, headers=headers) as resp:
                         if resp.status == 200:
                             return await resp.json(content_type=None)
@@ -520,7 +519,7 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
         watched_ids = self._get_watched_ids()
 
         try:
-            async with async_timeout.timeout(60 + 15 * ((len(watched_ids) + MAX_CONCURRENT_MODEL_FETCHES - 1) // MAX_CONCURRENT_MODEL_FETCHES)):
+            async with asyncio.timeout(60 + 15 * ((len(watched_ids) + MAX_CONCURRENT_MODEL_FETCHES - 1) // MAX_CONCURRENT_MODEL_FETCHES)):
                 async with aiohttp.ClientSession() as session:
                     async with session.get(API_BASE_URL, headers=headers) as response:
                         if response.status in (401, 403):
