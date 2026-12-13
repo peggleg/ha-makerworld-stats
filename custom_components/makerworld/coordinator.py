@@ -6,7 +6,8 @@ import json
 import logging
 import re
 import time
-from datetime import timedelta
+from datetime import timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import aiohttp
@@ -372,10 +373,26 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                 merged.append(mid_str)
         return merged
 
+    @staticmethod
+    def _retry_after_seconds(value: str | None) -> float:
+        """Parse Retry-After as delay-seconds or an HTTP-date; default 2s."""
+        if value is not None:
+            try:
+                return float(max(0, int(value)))
+            except (ValueError, OverflowError):
+                try:
+                    retry_at = parsedate_to_datetime(value)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    return max(0.0, retry_at.timestamp() - time.time())
+                except (TypeError, ValueError, OverflowError, OSError):
+                    pass
+        return RETRY_AFTER_DEFAULT_SECONDS
+
     async def _async_fetch_design_json(self, session, url, headers, design_id):
         """Fetch design JSON, retrying once on HTTP 429."""
-        for attempt in range(2):
-            async with self._fetch_semaphore:
+        async with self._fetch_semaphore:
+            for attempt in range(2):
                 async with asyncio.timeout(15):
                     async with session.get(url, headers=headers) as resp:
                         if resp.status == 200:
@@ -385,20 +402,25 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                                 "Failed to fetch model %s (HTTP %s)", design_id, resp.status
                             )
                             return None
-                        retry_after = resp.headers.get("Retry-After")
-            if attempt == 0:
-                try:
-                    delay = float(retry_after)
-                except (TypeError, ValueError):
-                    delay = RETRY_AFTER_DEFAULT_SECONDS
-                delay = min(max(delay, 1.0), RETRY_AFTER_MAX_SECONDS)
+                        if attempt == 1:
+                            _LOGGER.warning(
+                                "Rate limited fetching model %s after retry", design_id
+                            )
+                            return None
+                        delay = self._retry_after_seconds(resp.headers.get("Retry-After"))
+                if delay > RETRY_AFTER_MAX_SECONDS:
+                    _LOGGER.warning(
+                        "Rate limited fetching model %s; Retry-After exceeds %.0fs",
+                        design_id,
+                        RETRY_AFTER_MAX_SECONDS,
+                    )
+                    return None
                 _LOGGER.debug(
                     "Rate limited fetching model %s; retrying in %.0fs",
                     design_id,
                     delay,
                 )
                 await asyncio.sleep(delay)
-        _LOGGER.warning("Rate limited fetching model %s after retry", design_id)
         return None
 
     async def _async_fetch_design(self, session, design_id, headers):
@@ -519,7 +541,7 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
         watched_ids = self._get_watched_ids()
 
         try:
-            async with asyncio.timeout(60 + 15 * ((len(watched_ids) + MAX_CONCURRENT_MODEL_FETCHES - 1) // MAX_CONCURRENT_MODEL_FETCHES)):
+            async with asyncio.timeout(60) as update_timeout:
                 async with aiohttp.ClientSession() as session:
                     async with session.get(API_BASE_URL, headers=headers) as response:
                         if response.status in (401, 403):
@@ -577,6 +599,14 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
 
                     previous_models: dict[str, dict[str, Any]] = (self.data or {}).get(
                         "models", {}
+                    )
+
+                    # Each batch allows two 15s attempts plus a 30s rate-limit wait.
+                    batches = (
+                        len(target_ids) + MAX_CONCURRENT_MODEL_FETCHES - 1
+                    ) // MAX_CONCURRENT_MODEL_FETCHES
+                    update_timeout.reschedule(
+                        asyncio.get_running_loop().time() + 60 * batches + 5
                     )
 
                     fetched = await asyncio.gather(
