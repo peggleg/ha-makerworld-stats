@@ -39,6 +39,8 @@ from .const import (
     DEFAULT_GIFT_CARD_VALUE,
     DEFAULT_CURRENCY,
     DEFAULT_SCAN_INTERVAL,
+    RETRY_AFTER_DEFAULT_SECONDS,
+    RETRY_AFTER_MAX_SECONDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -371,20 +373,43 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                 merged.append(mid_str)
         return merged
 
-    async def _async_fetch_design(self, session, design_id, headers):
-        url = DESIGN_API_URL.format(design_id=design_id)
-        try:
+    async def _async_fetch_design_json(self, session, url, headers, design_id):
+        """Fetch design JSON, retrying once on HTTP 429."""
+        for attempt in range(2):
             async with self._fetch_semaphore:
                 async with async_timeout.timeout(15):
                     async with session.get(url, headers=headers) as resp:
-                        if resp.status != 200:
+                        if resp.status == 200:
+                            return await resp.json(content_type=None)
+                        if resp.status != 429:
                             _LOGGER.warning(
                                 "Failed to fetch model %s (HTTP %s)", design_id, resp.status
                             )
                             return None
-                        raw = await resp.json(content_type=None)
+                        retry_after = resp.headers.get("Retry-After")
+            if attempt == 0:
+                try:
+                    delay = float(retry_after)
+                except (TypeError, ValueError):
+                    delay = RETRY_AFTER_DEFAULT_SECONDS
+                delay = min(max(delay, 1.0), RETRY_AFTER_MAX_SECONDS)
+                _LOGGER.debug(
+                    "Rate limited fetching model %s; retrying in %.0fs",
+                    design_id,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+        _LOGGER.warning("Rate limited fetching model %s after retry", design_id)
+        return None
+
+    async def _async_fetch_design(self, session, design_id, headers):
+        url = DESIGN_API_URL.format(design_id=design_id)
+        try:
+            raw = await self._async_fetch_design_json(session, url, headers, design_id)
         except Exception as err:
             _LOGGER.warning("Error fetching model %s: %s", design_id, err)
+            return None
+        if raw is None:
             return None
 
         d = raw.get("data", raw) if isinstance(raw, dict) else {}
