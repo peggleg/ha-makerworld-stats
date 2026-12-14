@@ -1,1 +1,2 @@
+# 0.13.190 pins homeassistant==2024.12.0, the minimum declared in hacs.json.
 pytest-homeassistant-custom-component==0.13.190
