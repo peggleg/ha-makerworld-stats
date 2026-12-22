@@ -1,5 +1,7 @@
 """Tests for coordinator retry, error and timeout handling."""
 import asyncio
+import json
+import logging
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 
@@ -12,12 +14,16 @@ from custom_components.makerworld import coordinator as coordinator_module
 from custom_components.makerworld.const import (
     API_BASE_URL,
     CONF_HANDLE,
+    CONF_MONITOR_ALL_MODELS,
     CONF_TOKEN,
     CONF_WATCHED_MODELS,
     DESIGN_API_URL,
     DOMAIN,
     MAX_CONCURRENT_MODEL_FETCHES,
+    MODEL_OVERVIEW_URL,
+    PUBLISHED_DESIGNS_URL,
     RETRY_AFTER_DEFAULT_SECONDS,
+    UPLOAD_PAGE_URL,
 )
 from custom_components.makerworld.coordinator import MakerWorldDataUpdateCoordinator
 from helpers import MockResponse
@@ -46,16 +52,48 @@ def make_coordinator() -> MakerWorldDataUpdateCoordinator:
     return coordinator
 
 
-def make_entry(hass, watched: list[str]) -> MockConfigEntry:
+def make_entry(hass, watched: list[str], monitor_all: bool = False) -> MockConfigEntry:
     """Create and register a config entry watching the given models."""
+    options = {CONF_WATCHED_MODELS: watched}
+    if monitor_all:
+        options[CONF_MONITOR_ALL_MODELS] = True
     entry = MockConfigEntry(
         domain=DOMAIN,
-        data={CONF_TOKEN: "token", CONF_HANDLE: ""},
-        options={CONF_WATCHED_MODELS: watched},
+        data={CONF_TOKEN: "token", CONF_HANDLE: "maker" if monitor_all else ""},
+        options=options,
         unique_id="u1",
     )
     entry.add_to_hass(hass)
     return entry
+
+
+PUBLISHED_URL = PUBLISHED_DESIGNS_URL.format(uid="u1", offset=0, limit=50)
+UPLOAD_URL = UPLOAD_PAGE_URL.format(handle="maker")
+EMPTY_UPLOAD_HTML = '<script id="__NEXT_DATA__" type="application/json">{}</script>'
+
+
+def overview_html(design_ids: list[str]) -> str:
+    """Build a data-overview page carrying the given design IDs."""
+    stat_list = [
+        {
+            "designId": design_id,
+            "title": f"Model {design_id}",
+            "cover": "c.png",
+            "download": 10,
+            "like": 1,
+            "print": 1,
+            "boost": 0,
+            "point": 0,
+            "collect": 0,
+            "view": 5,
+        }
+        for design_id in design_ids
+    ]
+    payload = {"props": {"pageProps": {"statisticalList": stat_list}}}
+    return (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        f"{json.dumps(payload)}</script>"
+    )
 
 
 class FakeResponse:
@@ -352,4 +390,178 @@ async def test_update_reschedules_timeout_for_model_count(
     assert len(fake_timeout.reschedules) == 1
     remaining = fake_timeout.reschedules[0] - asyncio.get_running_loop().time()
     assert abs(remaining - expected_seconds) < 1.5
+
+
+# --- Discovery degradation (Cloudflare blocking HTML pages) ---
+
+
+async def test_upload_page_403_keeps_models_without_warning(hass, routes, caplog):
+    routes[API_BASE_URL] = MockResponse(200, PROFILE_PAYLOAD)
+    routes[MODEL_OVERVIEW_URL] = MockResponse(200, text=overview_html(["1"]))
+    routes[UPLOAD_URL] = MockResponse(403)
+    routes[PUBLISHED_URL] = MockResponse(200, {"hits": [], "total": 0})
+    routes[DESIGN_API_URL.format(design_id="1")] = MockResponse(200, DESIGN_PAYLOAD)
+    caplog.set_level(logging.WARNING, logger="custom_components.makerworld.coordinator")
+    coordinator = MakerWorldDataUpdateCoordinator(
+        hass, make_entry(hass, [], monitor_all=True)
+    )
+
+    data = await coordinator._async_update_data()
+
+    assert data["models"]["1"]["download"] == 42
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+async def test_discovery_falls_back_to_published_api(hass, routes):
+    routes[API_BASE_URL] = MockResponse(200, PROFILE_PAYLOAD)
+    routes[MODEL_OVERVIEW_URL] = MockResponse(403)
+    routes[UPLOAD_URL] = MockResponse(403)
+    routes[PUBLISHED_URL] = MockResponse(
+        200, {"hits": [{"id": "1", "boostCnt": 0}], "total": 1}
+    )
+    routes[DESIGN_API_URL.format(design_id="1")] = MockResponse(200, DESIGN_PAYLOAD)
+    coordinator = MakerWorldDataUpdateCoordinator(
+        hass, make_entry(hass, [], monitor_all=True)
+    )
+
+    data = await coordinator._async_update_data()
+
+    assert set(data["models"]) == {"1"}
+    assert data["models"]["1"]["download"] == 42
+
+
+async def test_discovery_failure_keeps_previous_models_and_warns_once(
+    hass, routes, caplog
+):
+    routes[API_BASE_URL] = MockResponse(200, PROFILE_PAYLOAD)
+    routes[MODEL_OVERVIEW_URL] = MockResponse(403)
+    routes[UPLOAD_URL] = MockResponse(403)
+    routes[PUBLISHED_URL] = MockResponse(200, {"hits": [], "total": 0})
+    routes[DESIGN_API_URL.format(design_id="1")] = MockResponse(200, DESIGN_PAYLOAD)
+    caplog.set_level(logging.WARNING, logger="custom_components.makerworld.coordinator")
+    coordinator = MakerWorldDataUpdateCoordinator(
+        hass, make_entry(hass, [], monitor_all=True)
+    )
+    coordinator.data = {
+        "models": {"1": {"designId": "1", "title": "Old", "download": 10}}
+    }
+
+    first = await coordinator._async_update_data()
+    second = await coordinator._async_update_data()
+
+    assert first["models"]["1"]["download"] == 42
+    assert second["models"]["1"]["download"] == 42
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+async def test_discovery_warning_resets_after_success(hass, routes, caplog):
+    routes[API_BASE_URL] = MockResponse(200, PROFILE_PAYLOAD)
+    routes[MODEL_OVERVIEW_URL] = MockResponse(403)
+    routes[UPLOAD_URL] = MockResponse(403)
+    routes[PUBLISHED_URL] = MockResponse(200, {"hits": [], "total": 0})
+    routes[DESIGN_API_URL.format(design_id="1")] = MockResponse(200, DESIGN_PAYLOAD)
+    caplog.set_level(logging.WARNING, logger="custom_components.makerworld.coordinator")
+    coordinator = MakerWorldDataUpdateCoordinator(
+        hass, make_entry(hass, [], monitor_all=True)
+    )
+
+    await coordinator._async_update_data()
+    routes[MODEL_OVERVIEW_URL] = MockResponse(200, text=overview_html(["1"]))
+    await coordinator._async_update_data()
+    routes[MODEL_OVERVIEW_URL] = MockResponse(403)
+    await coordinator._async_update_data()
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+
+
+async def test_clean_empty_discovery_clears_previous_models(hass, routes):
+    routes[API_BASE_URL] = MockResponse(200, PROFILE_PAYLOAD)
+    routes[MODEL_OVERVIEW_URL] = MockResponse(200, text=overview_html([]))
+    routes[UPLOAD_URL] = MockResponse(200, text=EMPTY_UPLOAD_HTML)
+    routes[PUBLISHED_URL] = MockResponse(200, {"hits": [], "total": 0})
+    coordinator = MakerWorldDataUpdateCoordinator(
+        hass, make_entry(hass, [], monitor_all=True)
+    )
+    coordinator.data = {
+        "models": {"1": {"designId": "1", "title": "Old", "download": 10}}
+    }
+
+    data = await coordinator._async_update_data()
+
+    assert data["models"] == {}
+    assert coordinator.last_discovery_complete is True
+
+
+async def test_watched_mode_ignores_published_discovery_ids(hass, routes):
+    routes[API_BASE_URL] = MockResponse(200, PROFILE_PAYLOAD)
+    routes[PUBLISHED_URL] = MockResponse(
+        200, {"hits": [{"id": "2", "boostCnt": 0}], "total": 1}
+    )
+    routes[DESIGN_API_URL.format(design_id="1")] = MockResponse(200, DESIGN_PAYLOAD)
+    routes[DESIGN_API_URL.format(design_id="2")] = MockResponse(
+        200, {"data": {"id": "2", "title": "Two", "downloadCount": 5}}
+    )
+    coordinator = MakerWorldDataUpdateCoordinator(hass, make_entry(hass, ["1"]))
+
+    data = await coordinator._async_update_data()
+
+    assert set(data["models"]) == {"1"}
+
+
+async def test_partial_published_discovery_retains_previous_models(hass, routes):
+    routes[API_BASE_URL] = MockResponse(200, PROFILE_PAYLOAD)
+    routes[MODEL_OVERVIEW_URL] = MockResponse(403)
+    routes[UPLOAD_URL] = MockResponse(403)
+    routes[PUBLISHED_URL] = MockResponse(
+        200, {"hits": [{"id": "1", "boostCnt": 0}], "total": 1}
+    )
+    routes[DESIGN_API_URL.format(design_id="1")] = MockResponse(200, DESIGN_PAYLOAD)
+    routes[DESIGN_API_URL.format(design_id="2")] = MockResponse(
+        200, {"data": {"id": "2", "title": "Two", "downloadCount": 5}}
+    )
+    coordinator = MakerWorldDataUpdateCoordinator(
+        hass, make_entry(hass, [], monitor_all=True)
+    )
+    coordinator.data = {
+        "models": {"2": {"designId": "2", "title": "Old", "download": 3}}
+    }
+
+    data = await coordinator._async_update_data()
+
+    assert set(data["models"]) == {"1", "2"}
+    assert data["models"]["2"]["download"] == 5
+
+
+async def test_timeout_budget_counts_retained_models(hass, routes, monkeypatch):
+    routes[API_BASE_URL] = MockResponse(200, PROFILE_PAYLOAD)
+    routes[MODEL_OVERVIEW_URL] = MockResponse(403)
+    routes[UPLOAD_URL] = MockResponse(403)
+    routes[PUBLISHED_URL] = MockResponse(200, {"hits": [], "total": 0})
+    coordinator = MakerWorldDataUpdateCoordinator(
+        hass, make_entry(hass, [], monitor_all=True)
+    )
+    coordinator.data = {
+        "models": {
+            str(i): {"designId": str(i), "title": str(i), "download": 1}
+            for i in range(1, 13)
+        }
+    }
+
+    async def fake_fetch(session, design_id, headers):
+        return {"designId": design_id, "title": design_id, "download": 1}
+
+    fake_timeout = FakeTimeout(60)
+    monkeypatch.setattr(coordinator, "_async_fetch_design", fake_fetch)
+    monkeypatch.setattr(
+        coordinator_module.asyncio, "timeout", lambda delay: fake_timeout
+    )
+
+    data = await coordinator._async_update_data()
+
+    assert len(data["models"]) == 12
+    assert len(fake_timeout.reschedules) == 1
+    remaining = fake_timeout.reschedules[0] - asyncio.get_running_loop().time()
+    assert abs(remaining - 185) < 1.5
 

@@ -5,10 +5,13 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.makerworld.const import (
     API_BASE_URL,
     CONF_HANDLE,
+    CONF_MONITOR_ALL_MODELS,
     CONF_TOKEN,
     CONF_WATCHED_MODELS,
     DESIGN_API_URL,
     DOMAIN,
+    MODEL_OVERVIEW_URL,
+    PUBLISHED_DESIGNS_URL,
 )
 from helpers import MockResponse
 
@@ -98,3 +101,33 @@ async def test_known_models_prune_unselected_sensors(hass, routes):
     await hass.async_block_till_done()
 
     assert er.async_get(hass).async_get(stale.entity_id) is None
+
+
+async def test_degraded_discovery_skips_pruning(hass, routes):
+    routes[API_BASE_URL] = MockResponse(200, PROFILE_PAYLOAD)
+    routes[MODEL_OVERVIEW_URL] = MockResponse(403)
+    routes[
+        PUBLISHED_DESIGNS_URL.format(uid="u1", offset=0, limit=50)
+    ] = MockResponse(200, {"hits": [{"id": "1", "boostCnt": 0}], "total": 1})
+    routes[DESIGN_API_URL.format(design_id="1")] = MockResponse(200, DESIGN_PAYLOAD)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_TOKEN: "token", CONF_HANDLE: ""},
+        options={CONF_WATCHED_MODELS: [], CONF_MONITOR_ALL_MODELS: True},
+        unique_id="u1",
+    )
+    entry.add_to_hass(hass)
+
+    registry = er.async_get(hass)
+    stale = registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        "makerworld_u1_model_999",
+        suggested_object_id="makerworld_model_999",
+        config_entry=entry,
+    )
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert er.async_get(hass).async_get(stale.entity_id) is not None

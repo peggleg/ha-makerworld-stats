@@ -2,16 +2,17 @@
 
 
 class MockResponse:
-    def __init__(self, status=200, payload=None, headers=None):
+    def __init__(self, status=200, payload=None, headers=None, text=""):
         self.status = status
         self.headers = headers or {}
         self._payload = payload if payload is not None else {}
+        self._text = text
 
     async def json(self, content_type=None):
         return self._payload
 
     async def text(self):
-        return ""
+        return self._text
 
 
 class MockRequest:
