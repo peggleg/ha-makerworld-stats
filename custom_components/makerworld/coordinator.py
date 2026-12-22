@@ -125,8 +125,8 @@ def _extract_designs_from_next_data(obj: Any, found: dict[str, dict[str, Any]]) 
 
 async def async_fetch_uploaded_models(
     handle: str, token: str = ""
-) -> list[dict[str, Any]]:
-    """Fetch all uploaded models by merging data-overview (all historical) and @handle/upload (newest)."""
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch uploaded models; the bool is False when full data-overview failed to load."""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -140,6 +140,8 @@ async def async_fetch_uploaded_models(
 
     merged_by_id: dict[str, dict[str, Any]] = {}
     clean_handle = handle.strip().lstrip("@")
+    overview_ok = False
+    upload_ok = False
 
     async with asyncio.timeout(25):
         async with aiohttp.ClientSession() as session:
@@ -172,6 +174,11 @@ async def async_fetch_uploaded_models(
                                             "collect": int(item.get("collect", 0) or 0),
                                             "view": int(item.get("view", 0) or 0),
                                         }
+                                overview_ok = True
+                        else:
+                            _LOGGER.debug(
+                                "MakerWorld data-overview returned HTTP %s", resp.status
+                            )
                 except Exception as err:
                     _LOGGER.debug("data-overview model fetch error: %s", err)
 
@@ -206,6 +213,12 @@ async def async_fetch_uploaded_models(
                                                 )
                                             ),
                                         }
+                                upload_ok = True
+                        elif resp.status == 403:
+                            _LOGGER.debug(
+                                "MakerWorld upload page challenge for @%s (HTTP 403)",
+                                clean_handle,
+                            )
                         else:
                             _LOGGER.warning(
                                 "Failed to fetch MakerWorld upload page for @%s (HTTP %s)",
@@ -221,7 +234,7 @@ async def async_fetch_uploaded_models(
 
     models = list(merged_by_id.values())
     models.sort(key=lambda m: m["download"], reverse=True)
-    return models
+    return models, (overview_ok if token else upload_ok)
 
 
 class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
@@ -257,6 +270,7 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
         self._point_history: list[list[float]] = []
 
         self._fetch_semaphore = asyncio.Semaphore(MAX_CONCURRENT_MODEL_FETCHES)
+        self.last_discovery_complete = True
 
         scan_interval_min = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
         super().__init__(
@@ -570,9 +584,13 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                         session, resolved_uid, headers
                     )
 
+                    previous_models: dict[str, dict[str, Any]] = (self.data or {}).get(
+                        "models", {}
+                    )
                     target_ids: list[str] = []
                     seen_ids: set[str] = set()
                     fallback_by_id: dict[str, dict[str, Any]] = {}
+                    discovery_complete = True
 
                     if monitor_all:
                         data_preview = profile_data
@@ -584,22 +602,39 @@ class MakerWorldDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                             or data_preview.get("handle")
                             or ""
                         )
-                        all_models = await async_fetch_uploaded_models(resolved_handle, self.token)
+                        all_models, discovery_complete = (
+                            await async_fetch_uploaded_models(resolved_handle, self.token)
+                        )
                         for m in all_models:
                             mid = str(m["designId"])
                             fallback_by_id[mid] = m
                             if mid not in seen_ids:
                                 seen_ids.add(mid)
                                 target_ids.append(mid)
+                        # Published-designs API is already fetched for boosts; use its IDs
+                        # so discovery survives Cloudflare blocking the HTML pages.
+                        for mid in boosts_by_id:
+                            if mid not in seen_ids:
+                                seen_ids.add(mid)
+                                target_ids.append(mid)
+                        if not discovery_complete:
+                            for mid in previous_models:
+                                if mid not in seen_ids:
+                                    seen_ids.add(mid)
+                                    target_ids.append(mid)
 
                     for mid in watched_ids:
                         if mid not in seen_ids:
                             seen_ids.add(mid)
                             target_ids.append(mid)
 
-                    previous_models: dict[str, dict[str, Any]] = (self.data or {}).get(
-                        "models", {}
-                    )
+                    if not discovery_complete and self.last_discovery_complete:
+                        _LOGGER.warning(
+                            "MakerWorld model discovery is degraded (HTML pages blocked); "
+                            "keeping %d known models",
+                            len(target_ids),
+                        )
+                    self.last_discovery_complete = discovery_complete
 
                     # Each batch allows two 15s attempts plus a 30s rate-limit wait.
                     batches = (

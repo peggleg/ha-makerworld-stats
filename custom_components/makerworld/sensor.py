@@ -100,9 +100,10 @@ async def async_setup_entry(
         entities.append(MakerWorldModelSensor(coordinator, design_id, entry))
 
     # Remove stale profile sensors or unselected model sensors from registry.
-    # Skip when discovery returned no models: an empty list also happens on a
-    # network/parse failure, and pruning then would delete valid entities.
-    if models:
+    # Skip when discovery returned no models or was degraded: an empty or partial
+    # list also happens when Cloudflare blocks the HTML pages, and pruning then
+    # would delete valid entities.
+    if models and coordinator.last_discovery_complete:
         valid_unique_ids = {e.unique_id for e in entities}
         ent_reg = er.async_get(hass)
         for reg_entry in er.async_entries_for_config_entry(ent_reg, entry.entry_id):

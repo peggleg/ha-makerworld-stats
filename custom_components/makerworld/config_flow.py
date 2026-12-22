@@ -204,7 +204,7 @@ class MakerWorldOptionsFlowHandler(config_entries.OptionsFlow):
 
             if not monitor_all and handle:
                 token = self.config_entry.data.get(CONF_TOKEN, "")
-                self._discovered_models = await async_fetch_uploaded_models(handle, token)
+                self._discovered_models, _ = await async_fetch_uploaded_models(handle, token)
                 if self._discovered_models:
                     return await self.async_step_select_models()
 
